@@ -7,7 +7,7 @@ ENV/
 # Common environment files (do NOT commit secrets)
 .env
 .env.local
-.env.*
+.env
 
 # pyenv
 .python-version
