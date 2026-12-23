@@ -1,12 +1,23 @@
-# IPO Allotment Poller (KFin)
+# IPO Allotment Poller (KFintech & MUFG Intime)
 
-> A small unattended Selenium script to poll KFin's IPO allotment status page and report results for a company matching a configurable name prefix.
+> A small unattended Selenium script to poll **KFintech** and **MUFG Intime** (formerly Link Intime) IPO allotment status pages and report results for a company matching a configurable name prefix.
+
+## Supported Registrars
+
+| Registrar | Key / Aliases | Portal URL |
+|---|---|---|
+| **KFintech** | `kfin`, `kfintech` | https://ipostatus.kfintech.com/ |
+| **MUFG Intime** | `mufg`, `mufg-intime`, `linkintime` | https://in.mpms.mufg.com/Initial_Offer/public-issues.html |
+| **Auto (default)** | `auto` | Checks KFintech first, then MUFG Intime on each poll until the company is found |
 
 ## What it does
 
-- Opens https://ipostatus.kfintech.com/ in Chrome
-- Polls the IPO dropdown until a company whose name starts with the configured prefix appears
-- Submits your PAN and reads the result table; logs allotment quantity when available
+- Opens the configured registrar portal(s) in Chrome
+- Polls the IPO dropdown until a company whose name starts with `COMPANY_PREFIX` appears
+- Submits your PAN and parses the result table(s):
+  - **KFintech**: reads the Material UI result table and status chip
+  - **MUFG Intime**: ensures PAN mode is selected, handles multiple application tables under `#tbl_DetSec`, and handles jQuery UI alert modals (e.g. `No Record Found!!`)
+- Logs whether shares were allotted (including applied/allotted counts and category) and stops once a definitive result is received
 
 ## Requirements
 
@@ -15,56 +26,85 @@
 - Python packages:
   - `selenium`
   - `webdriver-manager` (optional but recommended)
-  - `python-dotenv` (optional; makes loading a `.env` file easy)
+  - `python-dotenv`
 
 Install with:
 
 ```bash
-pip install selenium webdriver-manager python-dotenv
+pip install -r requirements.txt
 ```
 
 ## Configuration
 
-Create a `.env` file in the project root, or set environment variables in your shell. The script reads `COMPANY_PREFIX` and `PAN`.
+Create a `.env` file in the project root (see `.env.example`), or pass CLI flags / environment variables.
 
-IMPORTANT: `.env` entries must not include spaces around `=`. Example:
+IMPORTANT: `.env` entries should not include spaces around `=`. Example:
 
+```env
+COMPANY_PREFIX=CARLSBERG
+PAN=YOURPAN123
+REGISTRAR=auto
+# Optional overrides:
+# POLL_INTERVAL=300
+# MAX_POLLS=288
+# HEADLESS=false
 ```
-COMPANY_PREFIX=<STARTING_STRING_OF_COMPANY_NAME> #eg DHOOT
-PAN=<PAN_NUMBER>
-```
 
-If you prefer not to use a `.env` file, set variables in your shell before running (examples below).
+## Usage
 
-## Run
-
-Headed (visible browser):
+### Run using `.env` (auto-detects KFin or MUFG)
 
 ```bash
 python ipo_allotment.py
 ```
 
-Headless (background):
-
-1. Edit `ipo_allotment.py` and set `HEADLESS = True` near the top.
-2. Run:
+### Poll MUFG Intime specifically
 
 ```bash
-python ipo_allotment.py
+python ipo_allotment.py --registrar mufg
 ```
+
+### Poll KFintech specifically
+
+```bash
+python ipo_allotment.py --registrar kfin
+```
+
+### Run headless or as a one-off check
+
+```bash
+# Headless polling on MUFG
+python ipo_allotment.py --registrar mufg --headless
+
+# Single check and exit (no sleep loop)
+python ipo_allotment.py --registrar mufg --company CARLSBERG --pan YOURPAN123 --once --headless
+```
+
+### CLI Options
+
+| Flag | Env Var | Default | Description |
+|---|---|---|---|
+| `-r`, `--registrar` | `REGISTRAR` | `auto` | `auto`, `kfin`, or `mufg` (and aliases like `linkintime`) |
+| `-c`, `--company` | `COMPANY_PREFIX` | — | Case-insensitive starting prefix of the IPO company name |
+| `-p`, `--pan` | `PAN` | — | 10-character PAN number |
+| `--interval` | `POLL_INTERVAL` | `300` | Seconds between poll attempts |
+| `--max-polls` | `MAX_POLLS` | `288` | Maximum poll attempts before stopping |
+| `--headless` / `--headed` | `HEADLESS` | `false` | Run Chrome headless (background) or visible |
+| `--once` | — | `false` | Run a single poll attempt and exit |
 
 ## Windows: set env for one session
 
 - CMD:
 
 ```bat
-set COMPANY_PREFIX=<STARTING_STRING_OF_COMPANY_NAME> #eg 'DHOOT'
-set PAN=<PAN_NUMBER>
+set COMPANY_PREFIX=CARLSBERG
+set PAN=YOURPAN123
+set REGISTRAR=mufg
 python ipo_allotment.py
 ```
 
 - PowerShell:
 
 ```powershell
-$env:COMPANY_PREFIX='<STARTING_STRING_OF_COMPANY_NAME>'; $env:PAN='<PAN_NUMBER>'; python ipo_allotment.py
+$env:COMPANY_PREFIX='CARLSBERG'; $env:PAN='YOURPAN123'; $env:REGISTRAR='mufg'; python ipo_allotment.py
 ```

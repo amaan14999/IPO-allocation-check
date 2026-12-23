@@ -1,72 +1,73 @@
 #!/usr/bin/env python3
 """
-KFintech IPO allotment poller
-===========================================
-Built for the live site's Material UI (MUI) DOM.
+IPO Allotment Poller (KFintech & MUFG Intime)
+=============================================
+Unattended Selenium poller supporting:
+  - KFintech    : https://ipostatus.kfintech.com/
+  - MUFG Intime : https://in.mpms.mufg.com/Initial_Offer/public-issues.html
 
-Flow (fully unattended, no captcha):
-  1. Open https://ipostatus.kfintech.com/ in Chrome.
-  2. Reload + check the IPO dropdown on a timer until a company whose name
-     starts with the target IPO company name appears.
-  3. Select it, type the PAN, click Submit.
-  4. Read the result table:
-       - "Allotted" value found  -> log it (and flag if > 0), then stop
-       - no result table yet      -> allotment not out; keep polling
-  Requirements:  pip install selenium   (Chrome installed; Selenium 4.6+)
+Flow:
+  1. Open the configured registrar page(s) in Chrome (or check both in 'auto' mode).
+  2. Poll the IPO company dropdown until a company whose name starts with
+     COMPANY_PREFIX appears.
+  3. Select it, enter the PAN, click Submit.
+  4. Read the result table(s):
+       - Numeric allotment value found -> log all application records and stop
+       - Not listed / no record yet    -> wait POLL_INTERVAL seconds and retry
 
-Selector notes:
-  - We anchor on SEMANTIC selectors (role=, stable ids, MuiXxx component
-    classes). We deliberately AVOID the css-XXXXXX hash classes -- MUI
-    regenerates those on every rebuild, so they are not stable.
-  - The one selector still unconfirmed is SUBMIT_BUTTON (its HTML wasn't
-    captured). It matches any button whose text contains "submit"; if the
-    button reads Search/Check/Proceed instead, edit that line.
+Requirements:
+  pip install selenium webdriver-manager python-dotenv
 """
 
+from __future__ import annotations
+
+import argparse
 import os
 import sys
 import time
 from datetime import datetime
-from dotenv import load_dotenv
+from typing import List, Optional, Sequence
 
+from dotenv import load_dotenv
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.common.by import By
-from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.common.action_chains import ActionChains
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import (
-    TimeoutException,
-    NoSuchElementException,
-    StaleElementReferenceException,
-    ElementClickInterceptedException,
+
+from registrars import (
+    AllotmentRecord,
+    BaseRegistrar,
+    PollResult,
+    get_registrars,
+    normalize_registrar,
 )
 
 load_dotenv()
 
-# ----------------------------- CONFIG ---------------------------------
-URL = "https://ipostatus.kfintech.com/"
-COMPANY_PREFIX = os.getenv(
-    "COMPANY_PREFIX"
-)  # matched case-insensitively at start of name
-PAN = os.getenv("PAN")  # <-- PUT YOUR PAN HERE
-POLL_INTERVAL = 300  # seconds between checks (5 min). Be gentle on the server.
-MAX_POLLS = 288  # 288 * 5min ~= 24h, then give up
-HEADLESS = False  # False = visible browser (headed); True = background (headless)
 
-# --- Selectors (confirmed from the live MUI DOM, except SUBMIT_BUTTON) ---
-DROPDOWN_TRIGGER = (By.CSS_SELECTOR, "div[role='combobox']")  # the Select box
-DROPDOWN_OPTIONS = (
-    By.CSS_SELECTOR,
-    "ul[role='listbox'] li[role='option']",
-)  # opened options
-PAN_INPUT = (By.CSS_SELECTOR, "#outlined-start-adornment")  # PAN text field
-RESULT_TABLE = (By.CSS_SELECTOR, "table.MuiTable-root")  # result table
-STATUS_CHIP = (By.CSS_SELECTOR, ".MuiChip-label")  # "Allotted" chip
-RESULT_CELLS = (By.CSS_SELECTOR, "td.MuiTableCell-root")  # label/value cells
-# Confirmed: the Submit button carries the stable custom class 'content-button'.
-SUBMIT_BUTTON = (By.CSS_SELECTOR, "button.content-button")
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+# ----------------------------- CONFIG ---------------------------------
+# Defaults can be overridden via .env / environment variables or CLI flags.
+REGISTRAR = os.getenv("REGISTRAR", "auto")  # "auto", "kfin", or "mufg"
+COMPANY_PREFIX = os.getenv("COMPANY_PREFIX")  # matched case-insensitively at start
+PAN = os.getenv("PAN")  # 10-character PAN
+POLL_INTERVAL = _env_int("POLL_INTERVAL", 300)  # seconds between polls (5 min)
+MAX_POLLS = _env_int("MAX_POLLS", 288)  # 288 * 5min ~= 24h, then give up
+HEADLESS = _env_bool("HEADLESS", False)  # False = visible Chrome; True = background
 # ----------------------------------------------------------------------
 
 
@@ -74,16 +75,15 @@ def log(msg: str) -> None:
     print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
 
 
-def build_driver() -> webdriver.Chrome:
+def build_driver(headless: bool = HEADLESS) -> webdriver.Chrome:
     opts = Options()
-    if HEADLESS:
+    if headless:
         opts.add_argument("--headless=new")
     opts.add_argument("--window-size=1200,900")
     opts.add_argument("--disable-blink-features=AutomationControlled")
     try:
         # Preferred: webdriver-manager downloads the driver matching your Chrome
         # and points Selenium straight at it, ignoring any stale driver on PATH.
-        #   pip install webdriver-manager
         from selenium.webdriver.chrome.service import Service
         from webdriver_manager.chrome import ChromeDriverManager
 
@@ -91,211 +91,251 @@ def build_driver() -> webdriver.Chrome:
             service=Service(ChromeDriverManager().install()), options=opts
         )
     except ImportError:
-        # Fallback: rely on Selenium's built-in manager. For this to work, remove
-        # any stale chromedriver.exe from PATH (e.g. C:\Windows\chromedriver.exe).
+        # Fallback: rely on Selenium's built-in manager.
         return webdriver.Chrome(options=opts)
 
 
-def open_and_select_company(driver) -> bool:
-    """Open the MUI Select and click the option starting with COMPANY_PREFIX.
-    Returns True if selected, False if it's not in the list yet."""
-    try:
-        box = WebDriverWait(driver, 15).until(
-            EC.element_to_be_clickable(DROPDOWN_TRIGGER)
+def format_record_summary(
+    registrar_name: str, matched_company: str, record: AllotmentRecord
+) -> str:
+    """Format a single definitive AllotmentRecord into a concise log line."""
+    qty = record.allotted if record.allotted is not None else 0
+    verdict = "ALLOTTED" if qty > 0 else "NOT ALLOTTED"
+    parts = [verdict, registrar_name]
+    if matched_company:
+        parts.append(matched_company)
+    if record.category:
+        parts.append(record.category)
+    if record.applicant_name:
+        parts.append(record.applicant_name)
+    share_label = "share" if qty == 1 else "shares"
+    if record.applied is not None:
+        parts.append(f"{qty} / {record.applied} {share_label}")
+    else:
+        parts.append(f"{qty} {share_label}")
+    if record.status:
+        parts.append(f"chip: '{record.status}'")
+    if record.note:
+        parts.append(f"note: {record.note}")
+    return "  |  ".join(parts)
+
+
+def log_poll_result(result: PollResult) -> None:
+    """Log detailed output for a registrar result that returned records."""
+    for idx, rec in enumerate(result.records, start=1):
+        prefix = (
+            f"Result [{result.registrar}] (#{idx})"
+            if len(result.records) > 1
+            else f"Result [{result.registrar}]"
         )
-        box.click()
-    except TimeoutException:
-        log("Dropdown box not clickable -- check DROPDOWN_TRIGGER.")
-        return False
+        extras = []
+        if rec.status:
+            extras.append(f"status chip: '{rec.status}'")
+        if rec.category:
+            extras.append(f"category: '{rec.category}'")
+        extras.append(f"row data: {rec.raw_data}")
+        if rec.note:
+            extras.append(f"note: '{rec.note}'")
+        log(f"{prefix} -> {', '.join(extras)}")
 
-    try:
-        options = WebDriverWait(driver, 10).until(
-            EC.presence_of_all_elements_located(DROPDOWN_OPTIONS)
-        )
-    except TimeoutException:
-        log("No options rendered after opening the dropdown.")
-        return False
-
-    prefix = COMPANY_PREFIX.lower()
-    for opt in options:
-        try:
-            if opt.text.strip().lower().startswith(prefix):
-                log(f'Selecting "{opt.text.strip()}".')
-                # Center the option in the list; sibling options can overlap the
-                # click point, so fall back to a direct JS click if intercepted.
-                driver.execute_script(
-                    "arguments[0].scrollIntoView({block:'center'});", opt
-                )
-                time.sleep(0.2)
-                try:
-                    opt.click()
-                except ElementClickInterceptedException:
-                    driver.execute_script("arguments[0].click();", opt)
-                return True
-        except StaleElementReferenceException:
-            continue
-
-    # Not found -> close the dropdown so the next poll starts clean.
-    ActionChains(driver).send_keys(Keys.ESCAPE).perform()
-    return False
-
-
-def _wait_menu_closed(driver) -> None:
-    """After picking an option, wait for the MUI dropdown list + backdrop to
-    disappear so they don't intercept the next interaction."""
-    try:
-        WebDriverWait(driver, 5).until(
-            EC.invisibility_of_element_located((By.CSS_SELECTOR, "ul[role='listbox']"))
-        )
-    except TimeoutException:
-        pass
-
-
-def enter_pan(driver) -> None:
-    _wait_menu_closed(driver)
-    field = WebDriverWait(driver, 10).until(EC.presence_of_element_located(PAN_INPUT))
-    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", field)
-    try:
-        field.clear()
-        field.click()
-        field.send_keys(PAN)
-    except Exception:
-        # JS fallback that also fires the event React/MUI listens for.
-        driver.execute_script(
-            "const el=arguments[0], v=arguments[1];"
-            "const set=Object.getOwnPropertyDescriptor("
-            "window.HTMLInputElement.prototype,'value').set;"
-            "set.call(el, v);"
-            "el.dispatchEvent(new Event('input',{bubbles:true}));",
-            field,
-            PAN,
-        )
-    # Confirm the value actually landed.
-    got = field.get_attribute("value")
-    if (got or "").strip().upper() != PAN.strip().upper():
-        log(f"WARNING: PAN field shows '{got}', expected '{PAN}'.")
-
-
-def click_submit(driver) -> None:
-    _wait_menu_closed(driver)
-    btn = WebDriverWait(driver, 10).until(EC.presence_of_element_located(SUBMIT_BUTTON))
-    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
-    try:
-        WebDriverWait(driver, 5).until(
-            EC.element_to_be_clickable(SUBMIT_BUTTON)
-        ).click()
-    except Exception:
-        driver.execute_script("arguments[0].click();", btn)
-
-
-def read_result(driver, timeout: int = 30):
-    """Wait for the result table. Returns (status_text, {label: value}).
-    Returns (None, {}) if no table appears (allotment likely not out yet)."""
-    try:
-        WebDriverWait(driver, timeout).until(
-            EC.presence_of_element_located(RESULT_TABLE)
-        )
-    except TimeoutException:
-        return None, {}
-
-    time.sleep(0.5)  # let all rows render
-
-    status = ""
-    try:
-        status = driver.find_element(*STATUS_CHIP).text.strip()
-    except NoSuchElementException:
-        pass
-
-    data = {}
-    for cell in driver.find_elements(*RESULT_CELLS):
-        try:
-            label = cell.find_element(By.TAG_NAME, "a").text.strip().rstrip(":").strip()
-            value = cell.find_element(By.TAG_NAME, "b").text.strip()
-            if label:
-                data[label] = value
-        except (NoSuchElementException, StaleElementReferenceException):
-            continue
-    return status, data
-
-
-def to_int(value):
-    if value is None:
-        return None
-    digits = value.replace(",", "").strip()
-    return int(digits) if digits.isdigit() else None
-
-
-def main() -> None:
-    if not COMPANY_PREFIX:
-        log(
-            "COMPANY_PREFIX not set — export it or add to a .env file (no spaces around '=')."
-        )
-        sys.exit(1)
-
-    if not PAN:
-        log("PAN not set — export it or add to a .env file.")
-        sys.exit(1)
-
-    if PAN.strip().upper() == "ABCDE1234F":
-        log("Set your real PAN in the PAN constant first.")
-        sys.exit(1)
-
-    driver = build_driver()
-    try:
-        for attempt in range(1, MAX_POLLS + 1):
+    for rec in result.records:
+        if rec.allotted is not None:
             log(
-                f"Poll #{attempt}: loading page, checking dropdown for "
-                f'"{COMPANY_PREFIX}"...'
+                format_record_summary(
+                    result.registrar, result.matched_company, rec
+                )
             )
-            driver.get(URL)
-            time.sleep(3)  # let the MUI app render
 
-            if not open_and_select_company(driver):
-                log(f'"{COMPANY_PREFIX}" not listed yet. Waiting {POLL_INTERVAL}s.')
-                time.sleep(POLL_INTERVAL)
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Poll KFintech and/or MUFG Intime IPO allotment status portals."
+    )
+    parser.add_argument(
+        "-r",
+        "--registrar",
+        default=None,
+        help=(
+            "Registrar to poll: 'auto' (checks KFin then MUFG), 'kfin', or 'mufg' "
+            "(also accepts aliases like 'kfintech' or 'linkintime'). "
+            "Overrides REGISTRAR env var."
+        ),
+    )
+    parser.add_argument(
+        "-c",
+        "--company",
+        default=None,
+        help="Case-insensitive starting prefix of the IPO company name (overrides COMPANY_PREFIX).",
+    )
+    parser.add_argument(
+        "-p",
+        "--pan",
+        default=None,
+        help="10-character PAN number (overrides PAN).",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=None,
+        help=f"Seconds between polls (default: {POLL_INTERVAL}).",
+    )
+    parser.add_argument(
+        "--max-polls",
+        type=int,
+        default=None,
+        help=f"Maximum poll attempts before giving up (default: {MAX_POLLS}).",
+    )
+    headless_group = parser.add_mutually_exclusive_group()
+    headless_group.add_argument(
+        "--headless",
+        action="store_true",
+        default=None,
+        help="Run Chrome in headless (background) mode.",
+    )
+    headless_group.add_argument(
+        "--headed",
+        action="store_false",
+        dest="headless",
+        help="Run Chrome with a visible browser window.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single poll attempt and exit without waiting.",
+    )
+    return parser
+
+
+def resolve_config(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    args = build_arg_parser().parse_args(argv)
+    registrar_raw = args.registrar if args.registrar is not None else REGISTRAR
+    args.registrar = normalize_registrar(registrar_raw)
+    args.company = (
+        args.company if args.company is not None else COMPANY_PREFIX
+    )
+    args.pan = args.pan if args.pan is not None else PAN
+    args.interval = (
+        args.interval if args.interval is not None else POLL_INTERVAL
+    )
+    args.max_polls = 1 if args.once else (
+        args.max_polls if args.max_polls is not None else MAX_POLLS
+    )
+    args.headless = (
+        args.headless if args.headless is not None else HEADLESS
+    )
+    return args
+
+
+def run_polling_loop(
+    driver,
+    registrars: List[BaseRegistrar],
+    company_prefix: str,
+    pan: str,
+    poll_interval: int,
+    max_polls: int,
+) -> Optional[PollResult]:
+    """Poll the given registrar(s) until a definitive allotment result is found."""
+    registrar_names = ", ".join(r.name for r in registrars)
+    log(
+        f'Starting IPO allotment poller | registrars: [{registrar_names}] | '
+        f'company prefix: "{company_prefix}" | interval: {poll_interval}s | '
+        f"max polls: {max_polls}"
+    )
+
+    for attempt in range(1, max_polls + 1):
+        captcha_hits = 0
+        for reg in registrars:
+            log(
+                f'Poll #{attempt} [{reg.name}]: loading {reg.url} and checking '
+                f'for "{company_prefix}"...'
+            )
+            result = reg.check_allotment(driver, company_prefix, pan)
+
+            if result.captcha_detected:
+                log(f"[{reg.name}] {result.message}")
+                captcha_hits += 1
                 continue
 
-            enter_pan(driver)
-            click_submit(driver)
+            if not result.company_found:
+                log(f"[{reg.name}] {result.message}")
+                continue
 
-            status, data = read_result(driver)
-            if not data:
+            if result.records:
+                log_poll_result(result)
+                if result.has_definitive_result:
+                    return result
                 log(
-                    "IPO listed but no result table (allotment likely not "
-                    f"finalized). Waiting {POLL_INTERVAL}s."
+                    f"[{reg.name}] Result table present but no numeric allotted "
+                    "quantity found. Check field labels or retry."
                 )
-                time.sleep(POLL_INTERVAL)
-                continue
-
-            qty = to_int(data.get("Allotted"))
-            log(f"Result -> status chip: '{status}', row data: {data}")
-
-            if qty is None:
-                log(
-                    "Result table present but no numeric 'Allotted' value found. "
-                    "Check RESULT_CELLS / label spelling."
-                )
-                time.sleep(POLL_INTERVAL)
-                continue
-
-            name = data.get("Name", "")
-            if qty > 0:
-                log(f"ALLOTTED  |  {name}  |  {qty} shares  |  chip: '{status}'")
             else:
-                log(f"NOT ALLOTTED  |  {name}  |  0 shares  |  chip: '{status}'")
-            break  # definitive result -- done
+                log(f"[{reg.name}] {result.message}")
 
-        else:
-            log("Gave up: reached MAX_POLLS without a definitive result.")
+            # Company was matched on this registrar; no need to check other
+            # registrars in the same poll cycle.
+            break
 
+        if captcha_hits == len(registrars):
+            log(
+                "Stopping: all configured registrar(s) presented a visible CAPTCHA."
+            )
+            return None
+
+        if attempt < max_polls:
+            log(f"Waiting {poll_interval}s before next poll...")
+            time.sleep(poll_interval)
+    else:
+        log("Gave up: reached max polls without a definitive result.")
+
+    return None
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    try:
+        cfg = resolve_config(argv)
+    except ValueError as exc:
+        log(f"CONFIG ERROR: {exc}")
+        sys.exit(2)
+
+    if not cfg.company:
+        log(
+            "COMPANY_PREFIX not set — pass --company, export it, or add to a .env "
+            "file (no spaces around '=')."
+        )
+        sys.exit(1)
+
+    if not cfg.pan:
+        log("PAN not set — pass --pan, export it, or add to a .env file.")
+        sys.exit(1)
+
+    if cfg.pan.strip().upper() == "ABCDE1234F":
+        log("Set your real PAN instead of the placeholder 'ABCDE1234F'.")
+        sys.exit(1)
+
+    registrars = get_registrars(cfg.registrar, logger=log)
+    driver = build_driver(headless=cfg.headless)
+    try:
+        run_polling_loop(
+            driver=driver,
+            registrars=registrars,
+            company_prefix=cfg.company,
+            pan=cfg.pan,
+            poll_interval=cfg.interval,
+            max_polls=cfg.max_polls,
+        )
+    except KeyboardInterrupt:
+        log("Interrupted by user.")
     except Exception as exc:
         import traceback
 
         log(f"ERROR: {type(exc).__name__}: {exc}")
         traceback.print_exc()
     finally:
-        if not HEADLESS:
-            input("\nPress Enter to close the browser...")
+        if not cfg.headless and not cfg.once:
+            try:
+                input("\nPress Enter to close the browser...")
+            except EOFError:
+                pass
         driver.quit()
 
 
